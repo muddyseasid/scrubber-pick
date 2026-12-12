@@ -37,6 +37,19 @@
     "temperature": 1.0,
     "baseline_window": 8
   },
+  "reinspection": {
+    "damp_moisture_pct": 18.5,
+    "max_moisture_pct": 100.0,
+    "min_depth_m": 5.0,
+    "max_depth_m": 220.0,
+    "min_temp_c": 1.0,
+    "max_temp_c": 34.0,
+    "min_mesh_grade": 0.0,
+    "min_dwell_minutes": 0.0,
+    "min_rmv_lpm": 0.0,
+    "auto_amend_safety": true,
+    "strict_out_of_order": false
+  },
   "storage": {
     "db_path": ":memory:"
   }

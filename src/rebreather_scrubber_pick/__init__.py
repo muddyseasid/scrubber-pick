@@ -2,9 +2,19 @@
 
 from .http_api import ScrubberApiRouter, create_server
 from .pipeline import PipelineConfig, ScrubberPickPipeline
+from .reinspection import (
+    InspectionRecord,
+    InspectionReceipt,
+    ReinspectionPolicy,
+    ReinspectionService,
+)
 
 __all__ = [
+    "InspectionRecord",
+    "InspectionReceipt",
     "PipelineConfig",
+    "ReinspectionPolicy",
+    "ReinspectionService",
     "ScrubberApiRouter",
     "ScrubberPickPipeline",
     "create_server",

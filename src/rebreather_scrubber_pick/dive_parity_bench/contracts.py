@@ -57,6 +57,7 @@ class FaultReplayReport:
     idempotent_replay_passed: bool
     conflict_rejected: bool
     details: dict[str, object]
+    reinspection_passed: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -67,6 +68,7 @@ class FaultReplayReport:
             "stale_epoch_rejected": self.stale_epoch_rejected,
             "idempotent_replay_passed": self.idempotent_replay_passed,
             "conflict_rejected": self.conflict_rejected,
+            "reinspection_passed": self.reinspection_passed,
             "details": self.details,
         }
 

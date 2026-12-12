@@ -10,9 +10,12 @@ from pathlib import Path
 
 from ..dive_shard_fold.contracts import FoldWeights
 from .contracts import (
+    AuditEventRow,
     BatchKeyConflictError,
     CommitReceipt,
     CommitRequest,
+    InspectionRecordRow,
+    InspectionSubmissionRow,
     OptimisticConcurrencyError,
     RetractionRecord,
     RollbackReceipt,
@@ -32,6 +35,26 @@ SCHEMA_SQL = (
     """CREATE TABLE IF NOT EXISTS retracted_canisters (
         canonical_key TEXT PRIMARY KEY, reason TEXT NOT NULL,
         retracted_at_version INTEGER NOT NULL, created_epoch_s INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS rank_batch_payloads (
+        batch_key TEXT PRIMARY KEY, version_epoch INTEGER NOT NULL,
+        payload_json TEXT NOT NULL, created_epoch_s INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS inspection_records (
+        inspection_key TEXT PRIMARY KEY, canonical_key TEXT NOT NULL,
+        order_kind INTEGER NOT NULL, order_seq INTEGER NOT NULL,
+        inspected_epoch_s INTEGER NOT NULL, payload_json TEXT NOT NULL,
+        disposition TEXT NOT NULL, reason TEXT NOT NULL, applied_version INTEGER NOT NULL,
+        status TEXT NOT NULL, payload_digest TEXT NOT NULL, created_epoch_s INTEGER NOT NULL)""",
+    """CREATE INDEX IF NOT EXISTS idx_inspection_records_key_order
+        ON inspection_records (canonical_key, order_kind, order_seq)""",
+    """CREATE TABLE IF NOT EXISTS inspection_audit (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL,
+        canonical_key TEXT NOT NULL DEFAULT '', inspection_key TEXT NOT NULL DEFAULT '',
+        version_epoch INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+        detail_json TEXT NOT NULL DEFAULT '{}', created_epoch_s INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS inspection_submissions (
+        inspection_key TEXT PRIMARY KEY, payload_digest TEXT NOT NULL,
+        canonical_key TEXT NOT NULL, receipt_json TEXT NOT NULL,
+        created_version INTEGER NOT NULL, created_epoch_s INTEGER NOT NULL)""",
 )
 
 
@@ -142,6 +165,14 @@ class ScrubberWalDbService:
                     "VALUES (?,?,?,?,?,?)",
                     (next_ver, request.batch_key, request.payload_digest, request.top_k_json, request.checksum_sha256, now_s),
                 )
+                if request.candidate_payload_json:
+                    cur.execute(
+                        "INSERT INTO rank_batch_payloads (batch_key,version_epoch,payload_json,created_epoch_s) "
+                        "VALUES (?,?,?,?) ON CONFLICT(batch_key) DO UPDATE SET "
+                        "version_epoch=excluded.version_epoch, payload_json=excluded.payload_json, "
+                        "created_epoch_s=excluded.created_epoch_s",
+                        (request.batch_key, next_ver, request.candidate_payload_json, now_s),
+                    )
                 cur.execute("UPDATE ledger_meta SET meta_val = ? WHERE meta_key = 'active_version'", (str(next_ver),))
                 cur.execute("COMMIT")
                 return CommitReceipt(
@@ -182,6 +213,7 @@ class ScrubberWalDbService:
 
     def rollback_to_version(self, target_version: int) -> RollbackReceipt:
         """Atomically roll back ledger versions and retractions strictly newer than target_version."""
+        now_s = int(time.time())
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
@@ -209,10 +241,35 @@ class ScrubberWalDbService:
                     "DELETE FROM retracted_canisters WHERE retracted_at_version > ?",
                     (target_version,),
                 ).rowcount
+                fenced_inspections = cur.execute(
+                    "UPDATE inspection_records SET status = 'ROLLED_BACK' "
+                    "WHERE applied_version > ? AND status = 'APPLIED'",
+                    (target_version,),
+                ).rowcount
+                cur.execute(
+                    "INSERT INTO inspection_audit (event_type,canonical_key,inspection_key,version_epoch,reason,detail_json,created_epoch_s) "
+                    "VALUES ('ROLLBACK','','',?,?,?,?)",
+                    (
+                        target_version,
+                        f"rollback_to_version_{target_version}_from_{active_ver}",
+                        json.dumps(
+                            {
+                                "from_version": active_ver,
+                                "target_version": target_version,
+                                "reverted_versions": int(reverted),
+                                "cleared_retractions": int(cleared),
+                                "fenced_inspections": int(fenced_inspections),
+                            },
+                            sort_keys=True,
+                        ),
+                        now_s,
+                    ),
+                )
                 cur.execute("UPDATE ledger_meta SET meta_val = ? WHERE meta_key = 'active_version'", (str(target_version),))
                 cur.execute("COMMIT")
                 return RollbackReceipt(
-                    active_ver, target_version, int(reverted), int(cleared), str(target_row["weights_json"]), "ROLLED_BACK"
+                    active_ver, target_version, int(reverted), int(cleared), str(target_row["weights_json"]),
+                    "ROLLED_BACK", int(fenced_inspections),
                 )
             except ValueError:
                 raise
@@ -243,3 +300,212 @@ class ScrubberWalDbService:
                 RetractionRecord(str(r["canonical_key"]), str(r["reason"]), int(r["retracted_at_version"]), int(r["created_epoch_s"]))
                 for r in rows
             ]
+
+    # ------------------------------------------------------------------
+    # Rank batch payloads (full candidate snapshot for amendment reruns)
+    # ------------------------------------------------------------------
+
+    def save_rank_batch_payload(
+        self, batch_key: str, version_epoch: int, payload_json: str, *, now_s: int | None = None
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO rank_batch_payloads (batch_key,version_epoch,payload_json,created_epoch_s) "
+                "VALUES (?,?,?,?) ON CONFLICT(batch_key) DO UPDATE SET version_epoch=excluded.version_epoch, "
+                "payload_json=excluded.payload_json, created_epoch_s=excluded.created_epoch_s",
+                (batch_key, version_epoch, payload_json, int(time.time() if now_s is None else now_s)),
+            )
+
+    def get_rank_batch_payload(self, batch_key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM rank_batch_payloads WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            return str(row["payload_json"]) if row else None
+
+    def get_active_rank_payload(self) -> tuple[int, str, str] | None:
+        """Return ``(active_version, batch_key, candidate_payload_json)`` for the active version."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT v.version_epoch AS ver, v.batch_key AS batch_key, p.payload_json AS payload_json "
+                "FROM ledger_meta m JOIN scrubber_versions v ON v.version_epoch = CAST(m.meta_val AS INTEGER) "
+                "LEFT JOIN rank_batch_payloads p ON p.batch_key = v.batch_key "
+                "WHERE m.meta_key = 'active_version'"
+            ).fetchone()
+            if row is None or row["payload_json"] is None:
+                return None
+            return int(row["ver"]), str(row["batch_key"]), str(row["payload_json"])
+
+    def get_active_board(self) -> tuple[int, list[dict[str, object]], str] | None:
+        """Return ``(active_version, published Top-K rows, active checksum)``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT v.version_epoch AS ver, c.top_k_json AS top_k_json, v.checksum_sha256 AS checksum "
+                "FROM ledger_meta m JOIN scrubber_versions v ON v.version_epoch = CAST(m.meta_val AS INTEGER) "
+                "LEFT JOIN canister_rank_commits c ON c.version_epoch = v.version_epoch "
+                "WHERE m.meta_key = 'active_version'"
+            ).fetchone()
+            if row is None:
+                return None
+            top_k: list[dict[str, object]] = []
+            if row["top_k_json"]:
+                parsed = json.loads(str(row["top_k_json"]))
+                if isinstance(parsed, list):
+                    top_k = [item for item in parsed if isinstance(item, dict)]
+            return int(row["ver"]), top_k, str(row["checksum"] or "")
+
+    # ------------------------------------------------------------------
+    # Supplementary inspection records, audit trail, and submission log
+    # ------------------------------------------------------------------
+
+    def insert_inspection_record(
+        self,
+        *,
+        inspection_key: str,
+        canonical_key: str,
+        order_kind: int,
+        order_seq: int,
+        inspected_epoch_s: int,
+        payload_json: str,
+        disposition: str,
+        reason: str,
+        applied_version: int,
+        status: str,
+        payload_digest: str,
+        now_s: int | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO inspection_records "
+                "(inspection_key,canonical_key,order_kind,order_seq,inspected_epoch_s,payload_json,"
+                "disposition,reason,applied_version,status,payload_digest,created_epoch_s) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    inspection_key, canonical_key, int(order_kind), int(order_seq), int(inspected_epoch_s),
+                    payload_json, disposition, reason, int(applied_version), status, payload_digest,
+                    int(time.time() if now_s is None else now_s),
+                ),
+            )
+
+    def insert_audit_event(
+        self,
+        *,
+        event_type: str,
+        canonical_key: str = "",
+        inspection_key: str = "",
+        version_epoch: int = 0,
+        reason: str = "",
+        detail: dict[str, object] | None = None,
+        now_s: int | None = None,
+    ) -> int:
+        detail_json = json.dumps(detail or {}, sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO inspection_audit "
+                "(event_type,canonical_key,inspection_key,version_epoch,reason,detail_json,created_epoch_s) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    event_type, canonical_key, inspection_key, int(version_epoch), reason, detail_json,
+                    int(time.time() if now_s is None else now_s),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_inspection_submission(self, inspection_key: str) -> InspectionSubmissionRow | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT inspection_key,payload_digest,canonical_key,receipt_json,created_version,created_epoch_s "
+                "FROM inspection_submissions WHERE inspection_key = ?",
+                (inspection_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            return InspectionSubmissionRow(
+                str(row["inspection_key"]), str(row["payload_digest"]), str(row["canonical_key"]),
+                str(row["receipt_json"]), int(row["created_version"]), int(row["created_epoch_s"]),
+            )
+
+    def insert_inspection_submission(
+        self,
+        *,
+        inspection_key: str,
+        payload_digest: str,
+        canonical_key: str,
+        receipt_json: str,
+        created_version: int,
+        now_s: int | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO inspection_submissions "
+                "(inspection_key,payload_digest,canonical_key,receipt_json,created_version,created_epoch_s) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    inspection_key, payload_digest, canonical_key, receipt_json, int(created_version),
+                    int(time.time() if now_s is None else now_s),
+                ),
+            )
+
+    def list_inspection_records(self, *, status: str | None = None) -> list[InspectionRecordRow]:
+        sql = (
+            "SELECT inspection_key,canonical_key,order_kind,order_seq,inspected_epoch_s,payload_json,"
+            "disposition,reason,applied_version,status,payload_digest,created_epoch_s "
+            "FROM inspection_records"
+        )
+        params: tuple[object, ...] = ()
+        if status is not None:
+            sql += " WHERE status = ?"
+            params = (status,)
+        sql += " ORDER BY created_epoch_s ASC, inspection_key ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_inspection_record(r) for r in rows]
+
+    @staticmethod
+    def _row_to_inspection_record(r: sqlite3.Row) -> InspectionRecordRow:
+        return InspectionRecordRow(
+            str(r["inspection_key"]), str(r["canonical_key"]), int(r["order_kind"]), int(r["order_seq"]),
+            int(r["inspected_epoch_s"]), str(r["payload_json"]), str(r["disposition"]), str(r["reason"]),
+            int(r["applied_version"]), str(r["status"]), str(r["payload_digest"]), int(r["created_epoch_s"]),
+        )
+
+    def list_latest_effective_inspections(self) -> list[InspectionRecordRow]:
+        """Newest APPLIED inspection row per canonical key (version-fenced by rollback status)."""
+        records = self.list_inspection_records(status="APPLIED")
+        chosen: dict[str, InspectionRecordRow] = {}
+        for row in records:
+            current = chosen.get(row.canonical_key)
+            order = (row.order_kind, row.order_seq, row.inspected_epoch_s)
+            current_order = (
+                (current.order_kind, current.order_seq, current.inspected_epoch_s) if current is not None else None
+            )
+            if current is None or order > current_order:  # type: ignore[operator]
+                chosen[row.canonical_key] = row
+        return [chosen[key] for key in sorted(chosen)]
+
+    def list_audit_events(self, *, limit: int | None = None) -> list[AuditEventRow]:
+        sql = (
+            "SELECT audit_id,event_type,canonical_key,inspection_key,version_epoch,reason,detail_json,created_epoch_s "
+            "FROM inspection_audit ORDER BY audit_id ASC"
+        )
+        params: tuple[object, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (int(limit),)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [
+                AuditEventRow(
+                    int(r["audit_id"]), str(r["event_type"]), str(r["canonical_key"]), str(r["inspection_key"]),
+                    int(r["version_epoch"]), str(r["reason"]), str(r["detail_json"]), int(r["created_epoch_s"]),
+                )
+                for r in rows
+            ]
+
+    def count_inspection_records(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) AS c FROM inspection_records").fetchone()["c"])
+
+    def count_audit_events(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) AS c FROM inspection_audit").fetchone()["c"])

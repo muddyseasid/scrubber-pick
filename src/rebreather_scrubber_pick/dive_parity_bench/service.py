@@ -13,6 +13,7 @@ from ..breakthrough_step import BreakthroughStepService, FeedbackLabel, StaleEpo
 from ..canister_lot_intake import CanisterCandidate, CanisterLotIntakeService, IntakePolicy
 from ..dive_shard_fold import DiveShardFoldService, FoldWeights
 from ..hypercapnia_gate import HypercapniaGateService
+from ..reinspection import InspectionRecord, ReinspectionPolicy, ReinspectionService
 from ..scrubber_wal_db import (
     BatchKeyConflictError,
     CommitRequest,
@@ -180,11 +181,121 @@ class DiveParityBenchService:
         finally:
             wal.close()
 
-        all_ok = all((parity.all_match, retraction_passed, rollback_ok, stale_epoch_rejected, idempotent_ok, conflict_rejected))
+        reinspection_passed = self._run_reinspection_fault_check()
+        all_ok = all((
+            parity.all_match, retraction_passed, rollback_ok, stale_epoch_rejected,
+            idempotent_ok, conflict_rejected, reinspection_passed,
+        ))
         return FaultReplayReport(
             all_ok, parity.all_match, retraction_passed, rollback_ok, stale_epoch_rejected, idempotent_ok, conflict_rejected,
             {"reference_checksum": parity.reference_checksum, "modes_verified": len(parity.modes)},
+            reinspection_passed=reinspection_passed,
         )
+
+    def _run_reinspection_fault_check(self) -> bool:
+        """Exercise 补检 latest-wins, idempotent retry, stale rejection, exclusion, and rollback."""
+        candidates = self.build_synthetic_candidates(12)
+        intake = CanisterLotIntakeService(self._policy)
+        ingested = intake.ingest_candidates(candidates)
+        weights = FoldWeights()
+        wal = ScrubberWalDbService(":memory:", initial_weights=weights)
+        registry = ReinspectionService(ReinspectionPolicy())
+        try:
+            norm_v1 = SorbentLifeNormService().normalize_batch(ingested.candidates, version_epoch=1)
+            fold_v1 = DiveShardFoldService().fold_candidates(
+                norm_v1.scaled, weights, mode="full", top_k=5, version_epoch=1
+            )
+            damp_key = fold_v1.ranked[0].canonical_key
+            base_candidate = next(c for c in candidates if c.canonical_key() == damp_key)
+            payload_json = json.dumps([c.to_payload_dict() for c in candidates], sort_keys=True)
+            wal.commit_batch(
+                CommitRequest(
+                    "fault-reinspect-b1", 0, "full",
+                    json.dumps([r.to_dict() for r in fold_v1.ranked]), fold_v1.checksum_sha256,
+                    json.dumps(weights.to_dict(), sort_keys=True), "PASS", fold_v1.total_active,
+                    hashlib.sha256(b"fault-reinspect-b1").hexdigest(), payload_json,
+                )
+            )
+
+            damp = InspectionRecord(
+                inspection_key="fault-reinspect-k1", canonical_key=damp_key, inspection_seq=1,
+                inspected_epoch_s=1760000100, moisture_pct=20.7, reason="damp_check",
+            )
+            receipt = registry.submit(damp, version_epoch=1, base=base_candidate)
+            if not receipt.accepted or receipt.disposition != "damp_quarantined":
+                return False
+            if damp_key not in registry.disqualified_keys():
+                return False
+
+            # Amendment rerun with the safety exclusion applied at fold level.
+            overlaid = registry.overlay_candidates(candidates)
+            ingested_v2 = intake.ingest_candidates(overlaid)
+            norm_v2 = SorbentLifeNormService().normalize_batch(ingested_v2.candidates, version_epoch=2)
+            fold_v2 = DiveShardFoldService().fold_candidates(
+                norm_v2.scaled, weights, mode="full", top_k=5, version_epoch=2,
+                retracted_keys=registry.disqualified_keys(),
+            )
+            if any(row.canonical_key == damp_key for row in fold_v2.ranked):
+                return False
+            amend_key = f"reinspection:{damp.inspection_key}"
+            wal.commit_batch(
+                CommitRequest(
+                    amend_key, 1, "full", json.dumps([r.to_dict() for r in fold_v2.ranked]),
+                    fold_v2.checksum_sha256, json.dumps(weights.to_dict(), sort_keys=True),
+                    "QUARANTINE_ACTIVE", fold_v2.total_active,
+                    hashlib.sha256(b"fault-reinspect-amend").hexdigest(),
+                    json.dumps([c.to_payload_dict() for c in overlaid], sort_keys=True),
+                )
+            )
+            wal.insert_inspection_record(
+                inspection_key=damp.inspection_key, canonical_key=damp_key,
+                order_kind=damp.order_key()[0], order_seq=damp.order_key()[1],
+                inspected_epoch_s=damp.inspected_epoch_s,
+                payload_json=json.dumps(damp.to_dict(), sort_keys=True),
+                disposition="damp_quarantined", reason=receipt.reason,
+                applied_version=2, status="APPLIED", payload_digest=damp.payload_digest(),
+            )
+            wal.insert_inspection_submission(
+                inspection_key=damp.inspection_key, payload_digest=damp.payload_digest(),
+                canonical_key=damp_key, receipt_json=json.dumps({"replayed": False}), created_version=2,
+            )
+            wal.insert_audit_event(
+                event_type="BOARD_AMENDED", canonical_key=damp_key, inspection_key=damp.inspection_key,
+                version_epoch=2, reason=receipt.reason,
+            )
+
+            # Identical retry is an idempotent replay with no new latest record.
+            replay = registry.submit(damp)
+            if not replay.replayed or len(registry.latest_records()) != 1:
+                return False
+            if wal.get_inspection_submission(damp.inspection_key) is None:
+                return False
+
+            # Older out-of-order record must not flip the damp reading back.
+            old = InspectionRecord(
+                inspection_key="fault-reinspect-old", canonical_key=damp_key, inspection_seq=0,
+                inspected_epoch_s=1759990001, moisture_pct=15.1,
+            )
+            stale_receipt = registry.submit(old, version_epoch=2)
+            if not stale_receipt.stale:
+                return False
+            if registry.latest_record(damp_key).moisture_pct != 20.7:
+                return False
+
+            # Rollback to v1 fences the amendment inspection and restores isolation.
+            rb = wal.rollback_to_version(1)
+            if rb.fenced_inspections != 1 or wal.get_active_version() != 1:
+                return False
+            registry.reset_to_version(1)
+            registry.rebuild_from_rows(wal.list_latest_effective_inspections(), active_version=1)
+            if registry.disqualified_keys() or registry.latest_record(damp_key) is not None:
+                return False
+            # Append-only submission log survives rollback for retry replay.
+            if wal.get_inspection_submission(damp.inspection_key) is None:
+                return False
+            return True
+        finally:
+            wal.close()
 
     def run_benchmark(self, items: int = 600, batches: int = 12) -> BenchmarkReport:
         """Benchmark throughput, P95 batch latency, and tracemalloc peak KiB."""

@@ -12,6 +12,8 @@ from .breakthrough_step import FeedbackLabel, StaleEpochError
 from .canister_lot_intake import CanisterLotIntakeService
 from .hypercapnia_gate import StaleGateVersionError
 from .pipeline import ScrubberPickPipeline
+from .reinspection import InspectionKeyConflictError as ReinspectionKeyConflictError
+from .reinspection import StaleInspectionError
 from .scrubber_wal_db import BatchKeyConflictError, OptimisticConcurrencyError
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
@@ -21,6 +23,15 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/scrubber/ledger", "summary": "Query WAL versions and weights"},
     {"method": "POST", "path": "/api/v1/scrubber/rollback", "summary": "Rollback WAL and fence modules"},
     {"method": "POST", "path": "/api/v1/scrubber/parity", "summary": "Run six-mode ranking parity audit"},
+    {"method": "POST", "path": "/api/v1/scrubber/reinspections", "summary": "Submit supplementary inspection; system decides board amend or next-version defer"},
+    {"method": "POST", "path": "/api/v1/scrubber/reinspection", "summary": "Alias for POST /reinspections"},
+    {"method": "POST", "path": "/api/v1/scrubber/reinspect", "summary": "Alias for POST /reinspections"},
+    {"method": "POST", "path": "/api/v1/scrubber/recheck", "summary": "Alias for POST /reinspections"},
+    {"method": "POST", "path": "/api/v1/scrubber/inspections", "summary": "Submit an inspection record (alias of /reinspections)"},
+    {"method": "POST", "path": "/api/v1/scrubber/inspection", "summary": "Alias for POST /reinspections"},
+    {"method": "GET", "path": "/api/v1/scrubber/inspections", "summary": "List latest effective inspections and safety quarantines"},
+    {"method": "GET", "path": "/api/v1/scrubber/audit", "summary": "Append-only inspection and rollback audit trail"},
+    {"method": "GET", "path": "/api/v1/scrubber/audit-log", "summary": "Alias for GET /audit"},
 )
 
 
@@ -68,8 +79,25 @@ class ScrubberApiRouter:
         if verb == "GET" and path == "/api/v1/scrubber/ledger":
             return int(HTTPStatus.OK), self._pipeline.query_ledger()
 
+        if verb == "GET" and path == "/api/v1/scrubber/inspections":
+            return int(HTTPStatus.OK), self._pipeline.query_reinspection_state()
+
+        if verb == "GET" and path in ("/api/v1/scrubber/audit", "/api/v1/scrubber/audit-log"):
+            state = self._pipeline.query_reinspection_state()
+            return int(HTTPStatus.OK), {"audit_events": state["audit_events"], "active_version": state["active_version"]}
+
         if verb == "POST" and path == "/api/v1/scrubber/rank":
             return self._handle_rank(body)
+
+        if verb == "POST" and path in (
+            "/api/v1/scrubber/reinspections",
+            "/api/v1/scrubber/reinspection",
+            "/api/v1/scrubber/reinspect",
+            "/api/v1/scrubber/recheck",
+            "/api/v1/scrubber/inspections",
+            "/api/v1/scrubber/inspection",
+        ):
+            return self._handle_reinspection(body)
 
         if verb == "POST" and path == "/api/v1/scrubber/rollback":
             return self._handle_rollback(body)
@@ -120,8 +148,35 @@ class ScrubberApiRouter:
                 top_k=top_k,
                 feedback=feedback,
             )
+            raw_inspections = payload.get("inspections")
+            if isinstance(raw_inspections, list) and raw_inspections:
+                inspection_results = []
+                for item in raw_inspections:
+                    inspection_results.append(
+                        self._pipeline.submit_reinspection_payload(
+                            item if isinstance(item, dict) else {"inspection": item}
+                        )
+                    )
+                result["reinspections"] = inspection_results
             return int(HTTPStatus.OK), result
-        except (OptimisticConcurrencyError, BatchKeyConflictError, StaleEpochError, StaleGateVersionError) as exc:
+        except (
+            OptimisticConcurrencyError,
+            BatchKeyConflictError,
+            StaleEpochError,
+            StaleGateVersionError,
+            ReinspectionKeyConflictError,
+            StaleInspectionError,
+        ) as exc:
+            return int(HTTPStatus.CONFLICT), {"error": "conflict", "message": str(exc)}
+        except (KeyError, TypeError, ValueError) as exc:
+            return int(HTTPStatus.BAD_REQUEST), {"error": "bad_request", "message": str(exc)}
+
+    def _handle_reinspection(self, body: bytes) -> tuple[int, dict[str, object]]:
+        try:
+            payload = self._parse_json_body(body)
+            result = self._pipeline.submit_reinspection_payload(payload)
+            return int(HTTPStatus.OK), result
+        except (ReinspectionKeyConflictError, StaleInspectionError, OptimisticConcurrencyError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": "conflict", "message": str(exc)}
         except (KeyError, TypeError, ValueError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": "bad_request", "message": str(exc)}

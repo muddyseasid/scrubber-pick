@@ -35,6 +35,25 @@ class CanisterCandidate:
     def canonical_key(self) -> str:
         return canonical_key_str(self.dive_profile, self.canister_sku, self.lot_seq)
 
+    def to_payload_dict(self) -> dict[str, object]:
+        """Serialize to the JSON payload shape understood by ``from_payload_dict``."""
+        return {
+            "dive_profile": self.dive_profile,
+            "canister_sku": self.canister_sku,
+            "lot_seq": self.lot_seq,
+            "mesh_grade": self.mesh_grade,
+            "dwell_minutes": self.dwell_minutes,
+            "water_temp_c": self.water_temp_c,
+            "depth_m": self.depth_m,
+            "rmv_lpm": self.rmv_lpm,
+            "moisture_pct": self.moisture_pct,
+            "inspected_epoch_s": self.inspected_epoch_s,
+            "is_padded": self.is_padded,
+            "is_expired": self.is_expired,
+            "shard_tag": self.shard_tag,
+            "retracted": self.retracted,
+        }
+
 
 @dataclass(frozen=True)
 class IntakePolicy:
