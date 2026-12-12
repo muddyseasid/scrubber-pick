@@ -1,0 +1,12 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18589:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      SCRUBBER_DB_PATH: /tmp/rebreather_scrubber_pick.sqlite3
+    restart: unless-stopped
